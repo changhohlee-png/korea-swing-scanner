@@ -1,3 +1,5 @@
+from guide import explain, score_text, show, LABELS
+LIMIT=3.0
 from watch import shortlist,command
 import hashlib
 from market_data import cap_filter,panel,fdr,offline
@@ -47,7 +49,7 @@ start=(pd.Timestamp(end)-pd.DateOffset(years=5)).date().isoformat()
 # Cache key rounded to a 15-minute boundary, always KST.
 slot=now.replace(minute=(now.minute//15)*15,second=0,microsecond=0)
 last_closed,week_map,calendar_ok=get_calendar(start,end,slot)
-st.title("Korea Swing Scanner · v3")
+st.title("Korea Swing Scanner · v4")
 st.caption("Qullamaggie 돌파 셋업 연구용 스캐너 · 주봉 EMA 3·9 보조 신호 · KST")
 st.caption(f"조회 시각 {now:%Y-%m-%d %H:%M} KST · 확인 가능한 최근 거래일: {last_closed.date() if last_closed is not None else '확인 불가'}")
 if not calendar_ok:
@@ -105,6 +107,7 @@ if page=="전략·사용법":
     st.markdown("[Qullamaggie 공개 셋업 설명](https://qullamaggie.com/my-3-timeless-setups-that-have-made-me-tens-of-millions/) · [공식 FAQ](https://qullamaggie.com/faq/) · [FinanceDataReader](https://github.com/FinanceData/FinanceDataReader)")
     st.stop()
 
+latest_session=last_closed
 local=None
 local_key=""
 manual=st.checkbox("CSV 전용 모드 · 자동 목록 조회 생략")
@@ -192,6 +195,9 @@ def analyze(row):
     stale=last_closed is not None and closed.index.max()!=last_closed
     is_prov=last_closed is None or active.index[-1]>last_closed
     status="데이터 지연/누락" if stale else "잠정" if is_prov else "일봉 확정"
+    gate=status if calendar_ok and latest_session==last_closed else "과거 자료 또는 거래일 미확인"
+    rec.update(explain(z,gate,params,LIMIT))
+    rec["점수 내역"]=score_text(z)
     return dict(rec,상태=status,기준일=active.index[-1].date().isoformat(),
         평균수량=active.Volume.tail(20).mean() if active.Volume.tail(20).count()==20 else np.nan,과열필터=bool(z.Overheat),종가=z.Close,시그널=("돌파 잠정" if is_prov and z.QSignal=="돌파 확인" else z.QSignal),**{"돌파 점수":z.QScore,"과열 경고":"주의" if z.Overheat else "",
         "EP 후보":"예" if z.EP else "", "피벗":z.Pivot,"피벗 거리(%)":z.NearPivot,"선행 상승(%)":z.Impulse,
@@ -288,6 +294,9 @@ if page=="스캐너":
     if ss.running: st.stop()
     if ss.scan_rows:
         data=pd.DataFrame(ss.scan_rows.values())
+        for col,default in [("매수 판단","판단 보류"),("판단 근거","가격 자료 조회 실패"),("다음 행동","시세를 재조회하세요.")]:
+            if col not in data: data[col]=default
+            else: data[col]=data[col].fillna(default)
         ok=data.상태.isin(["일봉 확정","잠정"]) & data.get("시그널",pd.Series(index=data.index,dtype=str)).fillna("데이터 부족").ne("데이터 부족")
         st.write(f"처리 {len(data):,} / {len(ss.queue):,} · 신호 계산 가능 {ok.sum():,} · 실패·지연·부족 {(~ok).sum():,} · 양 시장 미처리 {len(set(stocks.Code)-set(data.코드)):,}")
         if not ok.all():
@@ -310,6 +319,17 @@ if page=="스캐너":
             minimum=st.number_input("최소 돌파 점수",0,100,0)
             if minimum: view=view[view["돌파 점수"]>=minimum]
             view=view.sort_values("돌파 점수",ascending=False,na_position="last")
+        st.subheader("오늘의 매수 판단")
+        st.caption("관망 → 관심 등록 → 돌파 대기 → 매수 검토 순으로 조건이 갖춰집니다. 추격 보류와 판단 보류는 별도 경고입니다. 확정 일봉 기준이며 현재가와 다를 수 있습니다.")
+        stages=st.multiselect("보고 싶은 판단만 선택",LABELS)
+        if stages: view=view[view["매수 판단"].isin(stages)]
+        view=view.sort_values("매수 판단",key=lambda x:x.map({k:i for i,k in enumerate(LABELS)}),kind="stable")
+        counts=view["매수 판단"].value_counts()
+        st.write("  ·  ".join(f"{k} {counts[k]}개" for k in LABELS if counts.get(k,0)) or "해당 종목 없음")
+        if len(view):
+            labels={r["코드"]:f"{r['종목명']} ({r['코드']}) · {r['매수 판단']}" for r in view[["코드","종목명","매수 판단"]].to_dict("records")}
+            focus=st.selectbox("쉽게 설명할 종목",list(labels),format_func=labels.get)
+            show(st,view[view.코드==focus].iloc[0],params,LIMIT)
         st.write(f"검색 결과 {len(view):,}개")
         with st.expander("다음 거래일 감시 · 아이폰 알림",expanded=True):
             st.caption("현재 결과 중 일봉 확정 · 돌파 임박/셋업 준비 · 피벗 이하 · 과열 제외. 점수와 피벗 근접 순입니다.")
@@ -329,7 +349,7 @@ if page=="스캐너":
                     st.code(cmd,language=None,wrap_lines=True)
                     st.caption(f"피벗 초과 관측 → 당일 누적 거래량이 직전 20일 평균의 {vol_min:g}배 이상 → 피벗 복귀 경고. 장중 알림은 잠정이며 5분봉 종가 신호가 아닙니다.")
                 except Exception: st.warning("감시일을 산출할 수 없습니다. 기준일과 거래소 달력을 확인하세요.")
-        important=["종목명","코드","시총(억원)","시그널","상태","돌파 점수","피벗 거리(%)","주봉 EMA 확정","주봉 EMA 잠정","EP 후보","과열 경고","RS20(%)","ADR(%)","거래량 배수","평균 거래대금(억원)","기준일"]
+        important=["종목명","매수 판단","판단 근거","다음 행동","코드","시총(억원)","시그널","상태","돌파 점수","피벗 거리(%)","주봉 EMA 확정","주봉 EMA 잠정","EP 후보","과열 경고","RS20(%)","ADR(%)","거래량 배수","평균 거래대금(억원)","기준일"]
         order=[c for c in important if c in view]+[c for c in view if c not in important]
         st.dataframe(view[order],hide_index=True,width="stretch",height=min(600,44+len(view)*36))
         csv_download(view,"korea_swing_scan.csv")
@@ -393,6 +413,8 @@ if page=="백테스트":
     st.caption("상장폐지·생존편향, 액면분할/배당 검증, 체결 가능성·가격제한·거래정지·부분익절은 반영하지 않습니다. 규칙을 여러 번 수정하면 과최적화될 수 있습니다.")
     st.stop()
 
+state="거래일 미확인" if not calendar_ok else "잠정" if last_closed is None or active.index[-1]>last_closed else "데이터 지연/누락" if closed.empty or closed.index[-1]!=last_closed else "일봉 확정"
+show(st,dict(explain(z,state,params,LIMIT),종목명=row.Name,상태=state,기준일=active.index[-1].date(),종가=z.Close,피벗=z.Pivot,**{"돌파 점수":z.QScore,"점수 내역":score_text(z),"거래량 배수":z.VolumeRatio}),params,LIMIT)
 st.subheader("Qullamaggie 셋업 분석")
 a,b,c,dcol=st.columns(4)
 a.metric("종가",fmt(z.Close,0)); b.metric("돌파 점수",fmt(z.QScore,0)); c.metric("시그널","돌파 잠정" if (last_closed is None or active.index[-1]>last_closed) and z.QSignal=="돌파 확인" else z.QSignal); dcol.metric("피벗 거리",f"{fmt(z.NearPivot)}%")
