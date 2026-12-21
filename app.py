@@ -1,5 +1,7 @@
+from watch import shortlist,command
 import hashlib
-import math
+from market_data import cap_filter,panel,fdr,offline
+from engine import clean_daily
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -37,7 +39,7 @@ def fmt(x,dec=2):
     return f"{x:,.{dec}f}" if pd.notna(x) else "—"
 
 def csv_download(df,name,label="CSV 다운로드"):
-    st.download_button(label,df.to_csv(index=False).encode("utf-8-sig"),name,"text/csv",use_container_width=True)
+    st.download_button(label,df.to_csv(index=False).encode("utf-8-sig"),name,"text/csv",width="stretch")
 
 now=datetime.now(ZoneInfo("Asia/Seoul"))
 end=now.date().isoformat()
@@ -45,7 +47,7 @@ start=(pd.Timestamp(end)-pd.DateOffset(years=5)).date().isoformat()
 # Cache key rounded to a 15-minute boundary, always KST.
 slot=now.replace(minute=(now.minute//15)*15,second=0,microsecond=0)
 last_closed,week_map,calendar_ok=get_calendar(start,end,slot)
-st.title("Korea Swing Scanner")
+st.title("Korea Swing Scanner · v3")
 st.caption("Qullamaggie 돌파 셋업 연구용 스캐너 · 주봉 EMA 3·9 보조 신호 · KST")
 st.caption(f"조회 시각 {now:%Y-%m-%d %H:%M} KST · 확인 가능한 최근 거래일: {last_closed.date() if last_closed is not None else '확인 불가'}")
 if not calendar_ok:
@@ -62,7 +64,7 @@ with st.sidebar:
     ema_near=st.slider("주봉 EMA 돌파 임박 거리 (%)",.25,5.,1.,.25)
     provisional=st.toggle("진행 중 일봉 포함 (잠정)",False)
     st.caption("기본 수치는 국내 시장용 정량화 가설이며 원전의 고정 공식이 아닙니다.")
-    if st.button("데이터 캐시 새로고침",use_container_width=True):
+    if st.button("데이터 캐시 새로고침",width="stretch"):
         st.cache_data.clear()
         for k in ["scan_rows","scan_key","scan_batches"]: st.session_state.pop(k,None)
         st.rerun()
@@ -103,23 +105,53 @@ if page=="전략·사용법":
     st.markdown("[Qullamaggie 공개 셋업 설명](https://qullamaggie.com/my-3-timeless-setups-that-have-made-me-tens-of-millions/) · [공식 FAQ](https://qullamaggie.com/faq/) · [FinanceDataReader](https://github.com/FinanceData/FinanceDataReader)")
     st.stop()
 
-with st.spinner("국내 종목 목록 조회 중..."):
-    univ,warnings=listing()
-for msg in warnings: st.warning(msg)
-with st.expander("종목 목록 CSV / 직접 입력"):
+local=None
+local_key=""
+manual=st.checkbox("CSV 전용 모드 · 자동 목록 조회 생략")
+if manual:
+    univ,warnings=normalize_listing(pd.DataFrame(columns=["Code"])),[]
+else:
+    with st.spinner("국내 종목 목록 조회 중..."):
+        univ,warnings=listing()
+for msg in warnings: st.caption(msg)
+if st.checkbox("ETF 목록 추가 조회"):
+    try:
+        et=normalize_listing(fdr.StockListing("ETF/KR"),"ETF")
+        et["Marcap"]=np.nan
+        et["Basis"]="미확인"
+        univ=pd.concat([univ,et]).drop_duplicates("Code",keep="last").reset_index(drop=True)
+    except Exception: st.warning("ETF 목록 조회 실패")
+with st.expander("종목 목록 CSV / 직접 입력",expanded=manual or univ.empty):
     st.caption("전체 목록 조회 실패 시 CSV (Code, Name, Market; Industry, Marcap 선택)를 업로드할 수 있습니다. 시가총액은 원 단위.")
     upload=st.file_uploader("종목 목록 CSV",type=["csv"])
     if upload:
+        hist=st.checkbox("전 종목 일봉 통합 CSV로 분석 (스캐너 전용)")
         try:
-            u=normalize_listing(pd.read_csv(upload,dtype=str))
-            if u.empty: st.error("유효한 Code, Name, Market(KOSPI/KOSDAQ/ETF)이 없습니다.")
+            unit=st.selectbox("CSV 시가총액 단위 (단위 없는 열)",["원","백만원","억원"])
+            try: raw=pd.read_csv(upload,dtype=str)
+            except UnicodeDecodeError:
+                upload.seek(0)
+                raw=pd.read_csv(upload,dtype=str,encoding="cp949")
+            scale={"원":1,"백만원":1e6,"억원":1e8}[unit]
+            if hist and page=="스캐너":
+                local_key=hashlib.sha256(upload.getvalue()).hexdigest()
+                @st.cache_resource(max_entries=1,ttl=900)
+                def load_history(digest,scale,_raw):
+                    return offline(_raw,scale)
+                u,local,cut=load_history(local_key,scale,raw)
+                if last_closed is not None and cut>last_closed:
+                    st.error("확정 거래일까지의 일봉만 업로드하세요."); st.stop()
+                last_closed=cut
+                st.info(f"파일 기준일 {cut.date()} · 이 날짜의 코드 사용 · 지수 RS 제외")
+            else: u=normalize_listing(raw,unit=scale)
+            if u.empty: st.error("유효한 Code, Name, Market(KOSPI/KOSDAQ/ETF)이 없습니다."); st.stop()
             else:
                 univ=u
                 st.success(f"업로드 목록 {len(u):,}개 사용 중")
-        except Exception as exc: st.error(f"CSV 읽기 실패: {type(exc).__name__}")
+        except Exception as exc: st.error(f"CSV 읽기 실패: {type(exc).__name__} · 열 이름과 단위를 확인하세요."); st.stop()
     extra=st.text_input("추가 종목코드 (6자리, 쉼표로 구분)")
     exmarket=st.selectbox("추가 종목 시장",["KOSPI","KOSDAQ","ETF"])
-    if extra:
+    if extra and local is None:
         x=normalize_listing(pd.DataFrame({"Code":extra.replace(" ","").split(","),"Market":exmarket}))
         univ=pd.concat([univ,x],ignore_index=True).drop_duplicates("Code")
 if univ.empty:
@@ -139,7 +171,11 @@ def benchmark(market):
     return prices(code,start,end)[0]
 
 def analyze(row):
-    d,source=prices(row.Code,start,end)
+    bulk=st.session_state.get("bulk")
+    d=clean_daily(bulk[row.Code]) if bulk is not None and row.Code in bulk else pd.DataFrame()
+    source="CSV" if local is not None else "FDR 일별"
+    if local is None and (d.empty or d.index[-1]!=last_closed or row.Market=="ETF"):
+        d,source=prices(row.Code,start,end)
     rec={"코드":row.Code,"종목명":row.Name,"시장":row.Market,"업종":row.Industry,
          "시총(억원)":row.Marcap/1e8,"출처":source}
     if d.empty:
@@ -151,13 +187,13 @@ def analyze(row):
     w,confirmed=weekly_state(d)
     wc=w.loc[confirmed]; lastw=wc.iloc[-1] if len(wc) else None
     latest=w.iloc[-1]
-    rs=relative_strength(active,benchmark(row.Market))
+    rs=np.nan if local is not None else relative_strength(active,benchmark(row.Market))
     s,m,_=score_row(lastw,z,rs) if lastw is not None else (0,0,{})
     stale=last_closed is not None and closed.index.max()!=last_closed
     is_prov=last_closed is None or active.index[-1]>last_closed
     status="데이터 지연/누락" if stale else "잠정" if is_prov else "일봉 확정"
     return dict(rec,상태=status,기준일=active.index[-1].date().isoformat(),
-        종가=z.Close,시그널=("돌파 잠정" if is_prov and z.QSignal=="돌파 확인" else z.QSignal),**{"돌파 점수":z.QScore,"과열 경고":"주의" if z.Overheat else "",
+        평균수량=active.Volume.tail(20).mean() if active.Volume.tail(20).count()==20 else np.nan,과열필터=bool(z.Overheat),종가=z.Close,시그널=("돌파 잠정" if is_prov and z.QSignal=="돌파 확인" else z.QSignal),**{"돌파 점수":z.QScore,"과열 경고":"주의" if z.Overheat else "",
         "EP 후보":"예" if z.EP else "", "피벗":z.Pivot,"피벗 거리(%)":z.NearPivot,"선행 상승(%)":z.Impulse,
         "조정폭(%)":z.BaseWidth,"ADR(%)":z.ADR,"거래량 배수":z.VolumeRatio,"평균 거래대금(억원)":z.Turnover20/1e8,
         "RS20(%)":rs,"RS 기준":"KOSDAQ" if row.Market=="KOSDAQ" else "KOSPI",
@@ -168,49 +204,102 @@ def analyze(row):
         "EMA3/9 간격(%)":latest.Gap,"보조 점수":f"{s}/{m}" if m else "미확인"})
 
 if page=="스캐너":
-    st.subheader("국내 모멘텀 돌파 스캐너")
-    st.caption("전체 종목 목록을 조건별로 나누어 조회합니다. 선택된 묶음만 데이터를 요청하며 여러 묶음의 결과는 세션 중 합쳐집니다.")
-    markets=st.multiselect("시장",["KOSPI","KOSDAQ","ETF"],default=["KOSPI","KOSDAQ"])
-    selected=univ[univ.Market.isin(markets)].copy()
-    search=st.text_input("종목명 또는 코드 검색")
+    st.subheader("코스피 · 코스닥 전 종목")
+    ss=st.session_state
+    stocks=univ[univ.Market.isin(["KOSPI","KOSDAQ"])]
+    counts=stocks.Market.value_counts()
+    a,b,c=st.columns(3)
+    a.metric("KOSPI",int(counts.get("KOSPI",0)))
+    b.metric("KOSDAQ",int(counts.get("KOSDAQ",0)))
+    c.metric("시총 미확인",int(stocks.Marcap.isna().sum()))
+    if len(stocks)<1800 or len(counts)<2 or upload or extra:
+        st.warning("목록 범위 확인 필요 · 사용자 목록 또는 일부 종목입니다. 등록된 코드만 분석합니다.")
+    st.caption("제공 목록 기준 · 입력 단위 억원 · 1조원 = 10,000억원. 전 종목 스캔은 아래 필터와 무관하게 양 시장을 모두 분석합니다.")
+    cap=st.number_input("최소 시가총액 (억원)",0,100000000,0,100)
+    keep=st.checkbox("시총 미확인 종목도 별도로 포함",False)
+    markets=st.multiselect("결과 시장",["KOSPI","KOSDAQ","ETF"],default=["KOSPI","KOSDAQ"])
+    selected=univ[univ.Market.isin(markets)]
+    search=st.text_input("종목명 또는 코드 검색").strip()
     if search: selected=selected[selected.Name.str.contains(search,case=False,regex=False)|selected.Code.str.contains(search,case=False,regex=False)]
-    sectors=st.multiselect("업종 (목록 제공 시)",sorted(selected.Industry.astype(str).unique()))
+    sectors=st.multiselect("업종",sorted(selected.Industry.astype(str).unique()))
     if sectors: selected=selected[selected.Industry.isin(sectors)]
-    cap=st.number_input("최소 시가총액 (억원; 0이면 제한 없음)",0.,1e8,0.,100.)
-    if cap:
-        selected=selected[selected.Marcap>=cap*1e8]
-        st.caption("시총 미확인 종목/ETF는 시총 필터 적용 시 제외합니다.")
-    selected=selected.sort_values(["Marcap","Code"],ascending=[False,True],na_position="last").reset_index(drop=True)
-    if selected.empty: st.info("조건에 맞는 종목이 없습니다."); st.stop()
-    size=st.select_slider("한 번에 조회할 종목 수",options=[10,25,50,100],value=25)
-    n=math.ceil(len(selected)/size)
-    b=st.number_input(f"조회 묶음 (1–{n})",1,n,1,key=f"batch_{n}")
-    batch=selected.iloc[(b-1)*size:b*size]
-    key=hashlib.sha256((str(params)+str(ema_near)+str(provisional)+str(last_closed)+str(size)+selected.Code.str.cat(sep=",")).encode()).hexdigest()
-    if st.session_state.get("scan_key")!=key:
-        st.session_state.scan_key=key; st.session_state.scan_rows={}; st.session_state.scan_batches=set()
-    st.caption(f"대상 {len(selected):,}개 · 현재 묶음 {len(batch)}개 · 완료 묶음 {len(st.session_state.scan_batches)}/{n}")
-    if st.button("누적 결과 초기화"):
-        st.session_state.scan_rows={}; st.session_state.scan_batches=set()
-    if st.button("선택 묶음 스캔",type="primary",use_container_width=True):
-        progress=st.progress(0,text="검색 시작")
-        # Sequential calls, cloud rate limits/quotas respected; failure stays visible.
-        for j,row in enumerate(batch.itertuples(index=False)):
-            try: result=analyze(row)
-            except Exception as exc:
-                result={"코드":row.Code,"종목명":row.Name,"시장":row.Market,"상태":f"오류: {type(exc).__name__}"}
-            result["조회 시각(KST)"]=datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M")
-            st.session_state.scan_rows[row.Code]=result
-            progress.progress((j+1)/len(batch),text=f"{j+1}/{len(batch)} · {row.Name}")
-        st.session_state.scan_batches.add(b)
-        progress.empty()
-    if st.session_state.scan_rows:
-        data=pd.DataFrame(st.session_state.scan_rows.values())
-        view=data.copy()
-        sig=data.get("시그널",pd.Series(index=data.index,dtype=str))
+    missing=int(selected.Marcap.isna().sum())
+    maxcap=selected.Marcap.max()/1e8
+    selected=cap_filter(selected,cap,keep)
+    st.caption(f"필터 통과 {len(selected):,}개 · 필터 전 시총 최고 {fmt(maxcap,0)}억원 · 미확인 {missing}개")
+    if cap and missing: st.warning(f"시총 미확인 {missing}개를 "+("포함했습니다." if keep else "제외했습니다. 포함 옵션이나 시총 CSV를 이용하세요."))
+    if selected.empty: st.info("현재 표시 조건에 해당하는 종목이 없습니다. 시장·검색어·시총 단위를 확인하세요.")
+    with st.expander("스캔 전 대상 목록 및 시총 확인"):
+        st.dataframe(selected.assign(시총억원=selected.Marcap/1e8).sort_values("Marcap",ascending=False),hide_index=True)
+    key=(local_key,str(params),ema_near,provisional,str(last_closed),end,hashlib.sha256(univ.to_csv(index=False).encode()).hexdigest())
+    if ss.get("scan_key")!=key:
+        ss.update(scan_key=key,scan_rows={},queue=[],running=False,bulk=None)
+    st.caption("처음 실행 시 수 분 이상 걸릴 수 있습니다. 완료 전 이 화면을 유지하세요. 필터 변경은 결과를 보존하며 전략 변경은 초기화합니다.")
+    quick=st.checkbox("확정 일봉 일괄 수집 (최근 125거래일 · 비수정주가)",value=True,disabled=provisional)
+    a,b=st.columns(2)
+    allrun=a.button("양 시장 전 종목 스캔",type="primary",disabled=ss.running or stocks.empty,width="stretch")
+    subset=b.button("필터 통과 종목만 스캔",disabled=ss.running or selected.empty,width="stretch")
+    if allrun or subset:
+        target=stocks if allrun else selected
+        ss.queue=target.sort_values("Marcap",ascending=False).Code.tolist()
+        ss.scan_rows={}
+        ss.bulk=local
+        ss.running=True
+        if local is None and quick and not provisional and calendar_ok and last_closed is not None and len(target)>100:
+            progress=st.progress(0,text="거래일별 전 종목 시세 수집")
+            try:
+                import exchange_calendars as xc
+                dates=xc.get_calendar("XKRX",start=pd.Timestamp(start)-pd.Timedelta(days=7),end=pd.Timestamp(end)+pd.Timedelta(days=14)).sessions_in_range(pd.Timestamp(start),last_closed)[-125:]
+                ss.bulk=panel([str(v.date()) for v in dates],lambda x:progress.progress(x,text=f"일괄 수집 {x:.0%}"))
+            except Exception:
+                ss.bulk=None
+            progress.empty()
+    if ss.queue:
+        if local is None: st.caption("일괄 일봉 사용 · 수정주가 및 장기 EMA는 상세 화면과 다를 수 있습니다." if ss.bulk is not None else "개별 시세 조회 중 또는 완료 · 일괄 자료 미지원·누락 시 자동 전환")
+        if ss.running:
+            if st.button("일시정지"): ss.running=False; st.rerun()
+        elif any(k not in ss.scan_rows for k in ss.queue):
+            if st.button("이어하기"): ss.running=True; st.rerun()
+        errors=[k for k,v in ss.scan_rows.items() if v["상태"] not in ["일봉 확정","잠정"]]
+        if local is None and errors and not ss.running and st.button(f"실패·지연 {len(errors)}개 개별 재조회"):
+            for k in errors: del ss.scan_rows[k]
+            ss.bulk=None
+            ss.running=True
+            st.rerun()
+        @st.fragment(run_every=2 if ss.running else None)
+        def work():
+            pending=[k for k in ss.queue if k not in ss.scan_rows]
+            total=len(ss.queue)
+            progress=st.progress(len(ss.scan_rows)/total,text=f"처리 {len(ss.scan_rows):,} / {total:,}")
+            if not ss.running: return
+            rows=univ.set_index("Code",drop=False)
+            for code in pending[:60 if ss.bulk is not None else 6]:
+                row=rows.loc[code]
+                try: result=analyze(row)
+                except Exception as exc:
+                    result={"코드":code,"종목명":row.Name,"시장":row.Market,"상태":f"오류: {type(exc).__name__}"}
+                result["조회 시각(KST)"]=datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M")
+                ss.scan_rows[code]=result
+                progress.progress(len(ss.scan_rows)/total,text=f"{len(ss.scan_rows):,} / {total:,} · {row.Name}")
+            if len(ss.scan_rows)==total:
+                ss.running=False
+                st.rerun()
+        work()
+    if ss.running: st.stop()
+    if ss.scan_rows:
+        data=pd.DataFrame(ss.scan_rows.values())
+        ok=data.상태.isin(["일봉 확정","잠정"]) & data.get("시그널",pd.Series(index=data.index,dtype=str)).fillna("데이터 부족").ne("데이터 부족")
+        st.write(f"처리 {len(data):,} / {len(ss.queue):,} · 신호 계산 가능 {ok.sum():,} · 실패·지연·부족 {(~ok).sum():,} · 양 시장 미처리 {len(set(stocks.Code)-set(data.코드)):,}")
+        if not ok.all():
+            with st.expander("실패·지연·데이터 부족 확인"):
+                st.dataframe(data[~ok],hide_index=True)
+        view=data[data.코드.isin(selected.Code)].copy()
+        if st.checkbox("실패·지연·데이터 부족 숨기기",True): view=view[ok.reindex(view.index)]
+        st.caption(f"현재 표시 범위 {len(view)}개 · 아래 통계는 추가 신호 필터 적용 전 기준")
+        sig=view.get("시그널",pd.Series(index=view.index,dtype=str))
         a,b1,c,d1=st.columns(4)
-        a.metric("조회 종목",len(data)); b1.metric("돌파 확인",int(((sig=="돌파 확인") & (data.상태=="일봉 확정")).sum()))
-        c.metric("돌파 임박",int((sig=="돌파 임박").sum())); d1.metric("EP 후보",int((data.get("EP 후보",pd.Series(dtype=str))=="예").sum()))
+        a.metric("조회 종목",len(view)); b1.metric("돌파 확인",int(((sig=="돌파 확인") & (view.상태=="일봉 확정")).sum()))
+        c.metric("돌파 임박",int((sig=="돌파 임박").sum())); d1.metric("EP 후보",int((view.get("EP 후보",pd.Series(dtype=str))=="예").sum()))
         if "시그널" in data:
             filter_sig=st.multiselect("돌파 시그널 필터",sorted(data.시그널.dropna().unique()))
             if filter_sig: view=view[view.시그널.isin(filter_sig)]
@@ -221,17 +310,36 @@ if page=="스캐너":
             minimum=st.number_input("최소 돌파 점수",0,100,0)
             if minimum: view=view[view["돌파 점수"]>=minimum]
             view=view.sort_values("돌파 점수",ascending=False,na_position="last")
-        important=["종목명","코드","시그널","상태","돌파 점수","피벗 거리(%)","주봉 EMA 확정","주봉 EMA 잠정","EP 후보","과열 경고","RS20(%)","ADR(%)","거래량 배수","평균 거래대금(억원)","기준일"]
+        st.write(f"검색 결과 {len(view):,}개")
+        with st.expander("다음 거래일 감시 · 아이폰 알림",expanded=True):
+            st.caption("현재 결과 중 일봉 확정 · 돌파 임박/셋업 준비 · 피벗 이하 · 과열 제외. 점수와 피벗 근접 순입니다.")
+            limit=st.slider("감시 후보 수 상한",1,30,15)
+            picks=shortlist(view,limit)
+            if len(data)!=len(ss.queue): st.warning("일시정지한 부분 결과입니다.")
+            if picks.empty:
+                st.info("조건에 맞는 후보가 없습니다. 기존 감시는 텔레그램에서 /stop 으로 해제할 수 있습니다.")
+            elif not calendar_ok or last_closed is None:
+                st.warning("거래소 달력을 확인할 수 없어 감시 등록을 중지했습니다.")
+            else:
+                try:
+                    cmd=command(picks,last_closed,vol_min)
+                    st.write(f"감시일 {cmd.split()[1]} · {len(picks)}종목 · 5분 간격")
+                    st.dataframe(picks[["종목명","코드","피벗","종가","돌파 점수","피벗 거리(%)"]],hide_index=True,width="stretch")
+                    st.caption("아래 명령 전체를 복사해 본인의 텔레그램 봇에게 보내세요. 등록 완료 답장을 확인하세요. 봇 최초 설치는 README를 참조하세요.")
+                    st.code(cmd,language=None,wrap_lines=True)
+                    st.caption(f"피벗 초과 관측 → 당일 누적 거래량이 직전 20일 평균의 {vol_min:g}배 이상 → 피벗 복귀 경고. 장중 알림은 잠정이며 5분봉 종가 신호가 아닙니다.")
+                except Exception: st.warning("감시일을 산출할 수 없습니다. 기준일과 거래소 달력을 확인하세요.")
+        important=["종목명","코드","시총(억원)","시그널","상태","돌파 점수","피벗 거리(%)","주봉 EMA 확정","주봉 EMA 잠정","EP 후보","과열 경고","RS20(%)","ADR(%)","거래량 배수","평균 거래대금(억원)","기준일"]
         order=[c for c in important if c in view]+[c for c in view if c not in important]
-        st.dataframe(view[order],hide_index=True,use_container_width=True,height=min(600,44+len(view)*36))
+        st.dataframe(view[order],hide_index=True,width="stretch",height=min(600,44+len(view)*36))
         csv_download(view,"korea_swing_scan.csv")
-        csv_download(data,"korea_swing_scan_all_batches.csv","전체 조회 결과 CSV")
+        csv_download(data,"korea_swing_scan_all_batches.csv","필터 전 처리 결과 CSV")
         if "업종" in data and "돌파 점수" in data:
             with st.expander("업종별 강도 (검색한 종목만)"):
                 sec=data.groupby("업종",dropna=False).agg(종목수=("코드","count"),평균점수=("돌파 점수","mean"),돌파수=("시그널",lambda s:(s=="돌파 확인").sum())).sort_values("평균점수",ascending=False)
-                st.dataframe(sec,use_container_width=True)
+                st.dataframe(sec,width="stretch")
     else:
-        st.info("시장 및 묶음을 선택하고 스캔 버튼을 누르세요. 무료 공급자가 느릴 경우 10개부터 시작하세요.")
+        st.info("양 시장 전 종목 스캔을 누르면 등록된 코드를 자동으로 순회합니다.")
     st.stop()
 
 # Detail / historical test: one security, avoids scanning whole universe on every rerun.
@@ -267,7 +375,7 @@ if page=="백테스트":
         c1,c2,c3=st.columns(3); c1.metric("완료 거래",len(trades)); c2.metric("승률",f"{(ret>0).mean()*100:.1f}%"); c3.metric("거래 복리",f"{(e.iloc[-1]-1)*100:.1f}%")
         st.caption(f"거래 종료시점 기준 MDD {(e.to_numpy()/peak-1).min()*100:.1f}% (일별 평가손익 제외). 미청산 거래 제외.")
         st.line_chart(pd.DataFrame({"거래 종료 기준 누적":e.values}))
-        st.dataframe(trades,hide_index=True,use_container_width=True); csv_download(trades,"qull_trades.csv")
+        st.dataframe(trades,hide_index=True,width="stretch"); csv_download(trades,"qull_trades.csv")
     else: st.info("현재 조건에서 완료된 돌파 거래가 없습니다.")
     events=breakout_events(q,fee)
     if len(events):
@@ -276,11 +384,11 @@ if page=="백테스트":
             ret=events[f"{n}일 수익률(%)"].dropna()
             summary.append({"보유기간":f"{n}일","표본":len(ret),"평균 수익률(%)":ret.mean(),"중앙값(%)":ret.median(),"승률(%)":(ret>0).mean()*100 if len(ret) else np.nan})
         st.markdown("**신호 발생 이후 독립 이벤트 수익률 (중복 보유 가능)**")
-        st.dataframe(pd.DataFrame(summary),hide_index=True,use_container_width=True); csv_download(events,"qull_events.csv")
+        st.dataframe(pd.DataFrame(summary),hide_index=True,width="stretch"); csv_download(events,"qull_events.csv")
     st.divider()
     st.markdown("**확정 주봉 EMA3·9 골든크로스 이벤트**")
     ew=event_study(closed,w,confirmed,fee)
-    st.dataframe(summarize_events(ew),hide_index=True,use_container_width=True)
+    st.dataframe(summarize_events(ew),hide_index=True,width="stretch")
     if len(ew): csv_download(ew,"weekly_ema_events.csv")
     st.caption("상장폐지·생존편향, 액면분할/배당 검증, 체결 가능성·가격제한·거래정지·부분익절은 반영하지 않습니다. 규칙을 여러 번 수정하면 과최적화될 수 있습니다.")
     st.stop()
@@ -296,7 +404,7 @@ table=pd.DataFrame([{"조건":k,"측정값":v,"통과":"✓" if ok else "—"} f
     ("범위 수축","후반 범위 ≤ 전반 85%",z.Tightening),("저점 상승","후반 저점 ≥ 전반",z.HigherLow),
     ("EMA 추세","EMA10 > EMA20 및 EMA20 상승",z.Trend),("ADR20",f"{fmt(q.ADR.shift().iloc[-1])}%",z.ADROK),
     ("거래량",f"{fmt(z.VolumeRatio)}배",z.VolOK),("거래대금",f"{fmt(z.Turnover20/1e8)}억원",z.Liquidity)]])
-st.dataframe(table,hide_index=True,use_container_width=True)
+st.dataframe(table,hide_index=True,width="stretch")
 st.subheader("기술적 차트")
 tf=st.radio("봉 기준",["일봉","주봉","월봉"],horizontal=True)
 plot=indicators(bars(active,tf))
@@ -320,8 +428,8 @@ fig.add_trace(go.Scatter(x=p.index,y=p.RSI,name="RSI14"),row=3,col=1)
 fig.add_hline(y=70,line_dash="dot",row=3,col=1); fig.add_hline(y=30,line_dash="dot",row=3,col=1)
 fig.update_layout(height=630,xaxis_rangeslider_visible=False,margin=dict(l=5,r=5,t=20,b=5),legend={"orientation":"h","y":1.02})
 fig.update_yaxes(range=[0,100],row=3,col=1)
-st.plotly_chart(fig,use_container_width=True)
-rs=relative_strength(active,benchmark(row.Market))
+st.plotly_chart(fig,width="stretch")
+rs=np.nan if local is not None else relative_strength(active,benchmark(row.Market))
 x1,x2,x3,x4=st.columns(4); x1.metric("RSI14",fmt(z.RSI)); x2.metric("ADX14",fmt(z.ADX)); x3.metric("ATR14",fmt(z.ATR)); x4.metric("상대강도 20일",f"{fmt(rs)}%")
 st.caption(f"상대강도는 {'KOSDAQ' if row.Market=='KOSDAQ' else 'KOSPI'} 대비 가격수익률 비율입니다. ETF도 KOSPI를 기본 비교지수로 사용합니다. MACD {fmt(z.MACD)} / Signal {fmt(z.MACDSignal)}.")
 st.subheader("주봉 EMA 3·9 신호")
@@ -334,11 +442,11 @@ if not bool(confirmed.iloc[-1]):
 st.subheader("매매 기준 (연구용)")
 a,b,c=st.columns(3); a.metric("이전 박스 고점",fmt(z.Pivot,0)); b.metric("신호일 저가",fmt(z.Low,0)); c.metric("EMA10",fmt(z.EMA10,0))
 st.caption("실제 진입가·손절 보장값이 아닙니다. ORH 및 체결 판단은 장중 별도 확인이 필요합니다.")
-if st.button("무료 외국인·기관 수급 조회",use_container_width=True):
+if st.button("무료 외국인·기관 수급 조회",width="stretch"):
     f=flows(code)
     if f.empty: st.info("무료 수급 조회 실패 또는 미지원. 점수에서 제외합니다.")
     else:
-        st.dataframe(f.head(20),use_container_width=True)
+        st.dataframe(f.head(20),width="stretch")
         total=flow_totals(f,closed.index)
         if total is not None and not wc.empty:
             s,m,_=score_row(wc.iloc[-1],z,rs,total); st.metric("수급 포함 보조 점수",f"{s}/{m}")
